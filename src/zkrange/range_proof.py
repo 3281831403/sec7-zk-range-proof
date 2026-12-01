@@ -17,12 +17,11 @@ _ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 _GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
 _GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
 _G = (_GX, _GY)
-_MAX_BITS = 2
+_MAX_BITS = 16
 _PROOF_TEXT = re.compile(
     r"^zkr1 bits=([1-9]|1[0-6]) c=([0-9a-f]{64}),([0-9a-f]{64}) b=("
     r"(?:[0-9a-f]{64},[0-9a-f]{64})(?:;(?:[0-9a-f]{64},[0-9a-f]{64}))*) p=("
-    r"(?:[0-9a-f]{64},){7}[0-9a-f]{64}(?:;(?:[0-9a-f]{64},){7}[0-9a-f]{64})*)\Z",
-    re.IGNORECASE,
+    r"(?:[0-9a-f]{64},){7}[0-9a-f]{64}(?:;(?:[0-9a-f]{64},){7}[0-9a-f]{64})*)\Z"
 )
 
 
@@ -108,16 +107,16 @@ def _check_point(point):
 
 
 def _check_scalar(value):
-    if type(value) is not int or not (0 <= value):
+    if type(value) is not int or not (0 <= value < _ORDER):
         raise ValueError("invalid scalar")
     return value
 
 
 def pedersen_commit(value, blinding):
     """Commit to a value as value*G + blinding*H."""
-    if type(value) is not int or value < 0:
+    if type(value) is not int or not (0 <= value < _ORDER):
         raise ValueError("invalid value")
-    if type(blinding) is not int:
+    if type(blinding) is not int or not (0 <= blinding < _ORDER):
         raise ValueError("invalid blinding")
     return _point_add(_point_mul(value), _point_mul(blinding, _H))
 
@@ -238,8 +237,9 @@ def verify_range(proof):
     total = None
     for index, bit_commitment in enumerate(bit_commitments):
         _check_point(bit_commitment)
-        total = _point_add(total, _point_mul(index, bit_commitment))
-    for index, item in enumerate(proofs):
+        total = _point_add(total, _point_mul(1 << index, bit_commitment))
+    parsed = []
+    for item in proofs:
         if not isinstance(item, dict) or frozenset(item) != frozenset(
             ("a0", "a1", "e0", "e1", "z0", "z1")
         ):
@@ -250,15 +250,27 @@ def verify_range(proof):
         e1 = _check_scalar(item["e1"])
         z0 = _check_scalar(item["z0"])
         z1 = _check_scalar(item["z1"])
+        parsed.append((a0, a1, e0, e1, z0, z1))
+    if total != commitment:
+        return False
+    for index, (a0, a1, e0, e1, z0, z1) in enumerate(parsed):
         challenge = _challenge(commitment, index, a0, a1, bits)
         p0 = bit_commitments[index]
         p1 = _point_sub(p0, _G)
+        if (e0 + e1) % _ORDER != challenge:
+            return False
+        if _point_mul(z0, _H) != _point_add(a0, _point_mul(e0, p0)):
+            return False
+        if _point_mul(z1, _H) != _point_add(a1, _point_mul(e1, p1)):
+            return False
     return True
 
 
 def encode_proof(proof):
     """Render a proof as one canonical line."""
-    if not isinstance(proof, dict) or "bits" not in proof:
+    if not isinstance(proof, dict) or frozenset(proof) != frozenset(
+        ("bits", "commitment", "bit_commitments", "proofs")
+    ):
         raise ValueError("invalid proof")
     bits = proof["bits"]
     if type(bits) is not int or not (1 <= bits <= _MAX_BITS):
@@ -266,6 +278,10 @@ def encode_proof(proof):
     commitment = _check_point(proof["commitment"])
     bit_commitments = proof["bit_commitments"]
     proofs = proof["proofs"]
+    if not isinstance(bit_commitments, (list, tuple)) or not isinstance(
+        proofs, (list, tuple)
+    ):
+        raise ValueError("invalid proof")
     if len(bit_commitments) != bits or len(proofs) != bits:
         raise ValueError("invalid proof")
     b_parts = []
@@ -274,6 +290,14 @@ def encode_proof(proof):
         b_parts.append("%064x,%064x" % point)
     p_parts = []
     for item in proofs:
+        if not isinstance(item, dict) or frozenset(item) != frozenset(
+            ("a0", "a1", "e0", "e1", "z0", "z1")
+        ):
+            raise ValueError("invalid proof")
+        _check_point(item["a0"])
+        _check_point(item["a1"])
+        for field in ("e0", "e1", "z0", "z1"):
+            _check_scalar(item[field])
         values = (
             item["a0"][0],
             item["a0"][1],
@@ -284,7 +308,7 @@ def encode_proof(proof):
             item["z0"],
             item["z1"],
         )
-        p_parts.append(",".join("%064X" % value for value in values))
+        p_parts.append(",".join("%064x" % value for value in values))
     return "zkr1 bits=%d c=%064x,%064x b=%s p=%s" % (
         bits,
         commitment[0],
@@ -356,7 +380,7 @@ def open_range(value, bits):
 
 def commit_range(state):
     """Stage 2: publish the Pedersen commitment."""
-    if state.get("phase") != "opened":
+    if not isinstance(state, dict) or state.get("phase") != "opened":
         raise ValueError("bad phase")
     committed = dict(state)
     committed["commitment"] = pedersen_commit(state["value"], state["blinding"])
@@ -366,18 +390,30 @@ def commit_range(state):
 
 def prove_range_state(state):
     """Stage 3: build the bitwise range proof."""
-    if state.get("phase") != "committed":
+    if not isinstance(state, dict) or state.get("phase") != "committed":
         raise ValueError("bad phase")
+    proof = prove_range(state["value"], state["bits"])
+    if proof["commitment"] != state["commitment"]:
+        raise ValueError("invalid proof")
     proved = dict(state)
-    proved["proof"] = prove_range(state["value"], state["bits"])
+    proved["proof"] = proof
     proved["phase"] = "proved"
     return proved
 
 
 def verify_range_state(state):
     """Stage 4: verify the proof; failure leaves the state untouched."""
-    if state.get("phase") != "proved":
+    if not isinstance(state, dict) or state.get("phase") != "proved":
         raise ValueError("bad phase")
+    proof = state.get("proof")
+    if (
+        not isinstance(proof, dict)
+        or "commitment" not in state
+        or proof.get("commitment") != state["commitment"]
+    ):
+        raise ValueError("invalid proof")
+    if not verify_range(proof):
+        raise ValueError("invalid proof")
     verified = dict(state)
     verified["phase"] = "verified"
     return verified
